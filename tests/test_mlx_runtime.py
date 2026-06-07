@@ -509,3 +509,58 @@ def test_mlx_retargeting_missing_input_is_noop():
     pipe = object.__new__(GradioLivePortraitPipeline)
 
     assert pipe.execute_image(0.0, 0.0, None, True) == (None, None)
+
+
+def _load_warping_spade_or_skip():
+    from src.runtime_assets import ensure_runtime_assets
+    from src.models.mlx_warping_spade_model import MlxWarpingSpadeModel
+
+    cfg = OmegaConf.load(CFG_PATH)
+    try:
+        ensure_runtime_assets(cfg)
+        return MlxWarpingSpadeModel(**cfg.models.warping_spade)
+    except Exception as exc:  # missing local assets and/or no network
+        pytest.skip(f"warping_spade runtime weights unavailable: {exc}")
+
+
+def test_warp_batch_matches_per_frame_warp():
+    import mlx.core as mx
+
+    model = _load_warping_spade_or_skip()
+
+    rng = np.random.default_rng(7)
+    f_s = (rng.standard_normal((1, 32, 16, 64, 64)).astype(np.float32) * 3.83)
+    kp_s = (rng.standard_normal((1, 21, 3)).astype(np.float32) * 0.3).clip(-1, 1)
+    kp_d = (rng.standard_normal((3, 21, 3)).astype(np.float32) * 0.3).clip(-1, 1)
+
+    batched = model.warp_batch(f_s, kp_s, kp_d, return_mx=True)
+    mx.eval(batched)
+    assert tuple(batched.shape[0:1]) == (3,)
+
+    f_s_mx = model._feature_to_mx(f_s)
+    kp_s_mx = model._source_kp_to_mx(kp_s)
+    for i in range(kp_d.shape[0]):
+        single = model.warping(f_s_mx, model._to_mx(kp_d[i:i + 1]), kp_s_mx)["out"]
+        mx.eval(single)
+        diff = float(mx.max(mx.abs(batched[i:i + 1].astype(mx.float32) - single.astype(mx.float32))))
+        # Same source feature, same driving kp, same kernels -> bit-exact.
+        assert diff == 0.0, f"warp_batch frame {i} diverged: {diff}"
+
+
+def test_predict_batch_matches_per_frame_predict():
+    model = _load_warping_spade_or_skip()
+
+    rng = np.random.default_rng(11)
+    f_s = (rng.standard_normal((1, 32, 16, 64, 64)).astype(np.float32) * 3.83)
+    kp_s = (rng.standard_normal((1, 21, 3)).astype(np.float32) * 0.3).clip(-1, 1)
+    kp_d = (rng.standard_normal((3, 21, 3)).astype(np.float32) * 0.3).clip(-1, 1)
+
+    batched = model.predict_batch(f_s, kp_s, kp_d, return_numpy=True, return_uint8=True)
+    assert batched.shape == (3, 512, 512, 3)
+    assert batched.dtype == np.uint8
+
+    for i in range(kp_d.shape[0]):
+        single = model.predict(f_s, kp_s, kp_d[i:i + 1], return_numpy=True, return_uint8=True)
+        assert single.shape == (512, 512, 3)
+        max_pix = int(np.abs(batched[i].astype(np.int32) - single.astype(np.int32)).max())
+        assert max_pix == 0, f"predict_batch frame {i} diverged by {max_pix} levels"

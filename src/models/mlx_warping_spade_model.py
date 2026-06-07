@@ -228,6 +228,83 @@ class MlxWarpingSpadeModel:
         self._temporal_warp_index += 1
         return out
 
+    @staticmethod
+    def _broadcast_to_batch(x: mx.array, batch: int) -> mx.array:
+        """Broadcast a single-source tensor (N=1) over the driving batch.
+
+        The source feature volume and source keypoints are fixed per source
+        image; only the driving keypoints vary across the batch. We broadcast
+        rather than tile to keep the source resident once in memory.
+        """
+        if x.shape[0] == batch:
+            return x
+        if x.shape[0] != 1:
+            raise ValueError(f"expected source batch 1, got {x.shape[0]}")
+        return mx.broadcast_to(x, (batch,) + tuple(x.shape[1:]))
+
+    def warp_batch(self, f_s, kp_s, kp_d, *, return_mx: bool = True):
+        """Batched WarpingNetwork (warp only, no SPADE).
+
+        One source (``f_s``, ``kp_s``) is warped by ``kp_d`` driving keypoints
+        stacked along the batch axis. Returns the warped feature volume
+        ``(B, H, W, C)`` that SPADE would consume. Temporal reuse is bypassed:
+        every batch element is a fresh warp.
+
+        Args:
+            f_s:  source appearance feature, NCDHW ``(1,32,16,64,64)`` or the
+                  already-converted NDHWC mx array.
+            kp_s: source keypoints ``(1, num_kp, 3)``.
+            kp_d: driving keypoints ``(B, num_kp, 3)`` (stacked over frames).
+        """
+        f_s_mx = self._feature_to_mx(f_s)
+        kp_s_mx = self._source_kp_to_mx(kp_s)
+        kp_d_mx = self._to_mx(kp_d)
+        if kp_d_mx.ndim != 3:
+            raise ValueError(f"expected kp_d (B, num_kp, 3), got {tuple(kp_d_mx.shape)}")
+        batch = kp_d_mx.shape[0]
+        f_s_b = self._broadcast_to_batch(f_s_mx, batch)
+        kp_s_b = self._broadcast_to_batch(kp_s_mx, batch)
+        out = self._fresh_warping_out(f_s_b, kp_d_mx, kp_s_b)
+        if return_mx:
+            return out
+        mx.eval(out)
+        return np.array(out.astype(mx.float32))
+
+    def predict_batch(
+        self,
+        f_s,
+        kp_s,
+        kp_d,
+        *,
+        return_numpy: bool = True,
+        return_uint8: bool = True,
+        return_mx: bool = False,
+    ):
+        """Batched warp + SPADE over a stack of driving keypoints.
+
+        Mirrors :meth:`predict` but processes ``B`` driving frames against a
+        single shared source in one shot, returning ``(B, H, W, 3)``. Intended
+        for offline video where future frames are available; realtime keeps
+        using :meth:`predict`.
+        """
+        if return_mx and return_numpy:
+            raise ValueError("return_mx and return_numpy are mutually exclusive")
+        warped_feature = self.warp_batch(f_s, kp_s, kp_d, return_mx=True)
+        img = self._spade_fn(warped_feature)  # (B, H, W, 3) in [0, 1]
+        if return_uint8 and self._fused_uint8:
+            img = image_to_uint8(img)
+        elif img.dtype != mx.float32:
+            img = img.astype(mx.float32)
+        if not (return_uint8 and self._fused_uint8):
+            img = mx.clip(img, 0.0, 1.0) * 255.0
+            if return_uint8:
+                img = img.astype(mx.uint8)
+        mx.eval(img)
+        if return_mx:
+            return img
+        out_dtype = np.uint8 if return_uint8 else np.float32
+        return np.array(img, dtype=out_dtype)  # (B, H, W, 3)
+
     def predict(
         self,
         *data,
