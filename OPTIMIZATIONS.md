@@ -1,14 +1,26 @@
 # Performance Notes — FasterLivePortrait-MLX
 
-> **2026-05 update — batched warp + corrected warp profile.** A later
-> investigation (in-process, thermal-controlled benchmarking) revised
-> several conclusions in the older sections below. Read
-> ["Batched warp (2026-05)"](#batched-warp-2026-05) first; where it
-> conflicts with the original text, the newer section is correct. TL;DR:
-> warp's cost is **mask Conv3d + hourglass**, *not* `grid_sample`; batching
-> warp gives a real but modest **~14%** on M1 Pro; and the experimental
-> "fused" env flags give **no** steady-state speedup (the apparent gains in
-> single-process runs were thermal/allocator noise).
+> **2026-05 update — batched warp + exhaustive warp post-mortem.** A later
+> investigation (in-process, thermal-controlled benchmarking) revised several
+> conclusions below. Read ["Batched warp (2026-05)"](#batched-warp-2026-05)
+> first; where it conflicts with the original text, the newer section wins.
+> TL;DR:
+> - warp's cost is **mask Conv3d (58%) + hourglass (36%)**, *not* `grid_sample`
+>   (<1%, despite the old "hottest kernel" claim).
+> - batching warp is a real but modest **~14%** on M1 Pro (plateau B≈4–6);
+>   **SPADE** batches far better (**+41%**) and rides the same `predict_batch`.
+> - **fp16 dtype for the warp stage** is a genuine **~1.12×** *and more
+>   accurate* than bf16 (warp has no overflow; the fp16 NaN issue is SPADE-only).
+> - the experimental "fused" env flags give **no** steady-state speedup
+>   (single-process gains were thermal/allocator noise).
+> - the mask conv is at a **structural OC=22 wall (~1.1 TFLOP/s)**, not MLX
+>   slack: confirmed by roofline, 5 custom Metal kernels (all ≤ the library),
+>   low-rank (full-rank), CPU (swaps), and **torch-MPS (same wall, framework-
+>   independent)**. Native conv3d is worse only because MLX lacks a good KD=7
+>   kernel — `packed2d` already routes around it.
+> - net realizable warp ceiling without quality loss: **fp16 × batch ≈ 1.3×**.
+>   Bigger wins live outside warp (SPADE), off M1 (M3/M4 matmul), or behind
+>   retraining (3×3 mask head). Temporal/spatial shortcuts all break eyes/mouth.
 
 
 Summary of benchmarks and dtype/profile investigations performed on this
@@ -394,28 +406,115 @@ Prototypes (not checked in): `/tmp/proto_mask_kernel.py` (naive),
 `/tmp/proto_mask_acc.py` (fp32/fp16/hybrid accumulate),
 `/tmp/e2e_mask_acc.py` (end-to-end pixel impact), `/tmp/roofline_mask.py`.
 
+### Why native conv3d is slow, and why packed2d is optimal (KD/OC scan)
+
+The reason the project uses the packed2d "Conv3d-as-Conv2d" trick became
+concrete. Native `nn.Conv3d` (142→22) efficiency vs depth-kernel KD (fp16, B=5):
+
+| KD | native | packed2d | native TFLOP/s |
+|---|---|---|---|
+| 1 | 102 ms | 94 | 0.98 |
+| 3 | 317 | 273 | 0.95 |
+| 5 | 650 | 451 | 0.77 |
+| **7** | **1636** | **628** | **0.43** |
+
+And vs output channels at 7×7×7: OC=22 → 1617 ms (0.43 TFLOP/s), OC=64 →
+**652 ms (3.13)**, OC=142 → **20145 ms (0.22)**. So MLX's native conv3d has
+**no good Metal kernel for large depth kernels (KD=7)** and its efficiency is
+wildly non-monotonic in OC (a kernel-selection artifact). The mask (7³,
+OC=22) lands in the worst cell of both axes. `packed2d` sidesteps all of it
+by routing the depth-flattened conv through MLX's mature `conv2d`, landing at
+the conv2d OC=22 roofline floor (628 ms, ~1.1 TFLOP/s). The efficient native
+point (OC=64, 3.13 TFLOP/s) is unreachable for 22 outputs without doing
+64-output work (652 ms ≈ packed2d). **packed2d is optimal; native is not a
+missing opportunity, it's a worse formulation we already avoid.**
+
+### torch-MPS confirms the wall is hardware-level, not MLX-specific
+
+Same mask shape on PyTorch 2.12 MPS (fp16, B=5): packed Conv2d (994→22)
+= **675 ms** (MLX 628 — MLX ~8% faster, parity); native Conv3d = **1469 ms**
+(2.3× slower, same as the naive LivePortrait port would be); square matmul
+4096³ = **4.1 TFLOP/s, identical to MLX** (both bottom out on the same Apple
+Metal GEMM). Conclusion: the OC=22 ~1.1 TFLOP/s ceiling is a property of the
+hardware + Apple's MPS kernels, **independent of framework**. A torch port
+would be the same or slower; MLX + packed2d is the right choice on Mac.
+
+### Hourglass is also at the floor — but because it's already efficient
+
+Per-block profile (fp16, B=5, whole hourglass ~394 ms): the high-resolution
+convs dominate — `down[0]` (110→64 @64²) 44 ms, `up[4]` 51 ms, and the
+**final Conv3d(142→142, 3³) 161 ms** (the single largest, ~15% of the whole
+warp); the deep low-res blocks are ~13 ms each. These are **fat-channel
+3×3×3 convs running at 2.2–2.8 TFLOP/s (50–68% of peak)** — efficient, no
+thin-OC penalty. Tested depth-packed conv2d and conv3d_via_2d on them: both
+**lose** to native (0.6–0.7×), the opposite of the mask. So hourglass is at
+MLX's floor *because native conv3d is already good for 3×3×3* — nothing to
+exploit. (The packed2d trick only wins for the degenerate 7³/thin-OC mask.)
+
+### Things that look promising but aren't (this round)
+
+- **mask on CPU.** The conv's im2col is ~32–64 GB (994×49 reduction over
+  327680 positions) → blows past 16 GB RAM → swap thrash. Even ignoring that,
+  CPU/AMX faces the same OC=22 tile penalty and is lower throughput, plus a
+  CPU step mid-pipeline forces a GPU→CPU→GPU sync barrier. Slower on all axes.
+- **Replacing the 7×7×7 with stacked 3×3 convs (exactly).** Impossible without
+  retraining: three 3×3×3 composed have ≤ 3×27 = **81 spatial DOF** vs the
+  7³ kernel's **343**; the learned kernel is full-rank (HOSVD), so it doesn't
+  live on that 81-dim manifold. A least-squares fit loses the unrepresentable
+  energy → degrades eyes/mouth. (Two 3×3 don't even match the RF — need three.)
+- **As a *retrained* architecture, stacked 3×3 is the single best big-win
+  path:** three 3×3×3 with ~64 intermediate channels ≈ **2.7× fewer FLOPs**
+  *and* escapes the KD=7 native pathology into the efficient 3×3×3 path →
+  potentially several× on the mask (>1.3× on warp). But it requires retraining
+  the dense-motion head (no weights for it) + eye/mouth re-validation. Out of
+  scope for inference-only work; flagged for anyone with a training setup.
+
+### Why our custom kernels lost to the library conv2d
+
+`mx.conv2d` is a production GEMM with years of Apple-GPU tuning: **register
+micro-tiling** (each thread computes a tile of outputs so loads amortize in
+registers), **vectorized loads** (float4/half8), **double-buffered prefetch**
+(load next tile while computing current), and **occupancy tuning**. Our
+prototypes were "one thread = one output position, scalar loads, explicit
+barriers" — memory/issue-bound. The tiled kernel got closest (0.90×) because
+it had *one* of those tricks (threadgroup tiling) but missed the rest. And
+even a perfect re-implementation would only *reach* MLX's ~1.1 TFLOP/s, not
+beat it, because the OC=22 structural ceiling sits above everyone. Custom
+kernels only win when the op has structure the general GEMM can't use *and*
+there's headroom — here there is neither.
+
 ### Where warp headroom actually is now
 
-Not in Python, env flags, or `grid_sample`. It is a **custom tiled Metal
-Conv3d for the 7×7×7 mask head** (and the hourglass convs) — threadgroup-
-cached input tiles + SIMD-group reduction. But: MLX's `conv2d` is already
-reasonably tuned, the Metal-4 `tensorops` attempt is *slower* on M1 (no
-matrix coprocessor), and the realistic payoff is the generic "1.5–2x kernel
-slack" against high effort and NaN/parity risk. **Recommendation: not worth
-it on M1-class hardware.** Re-evaluate on M3/M4 (hardware matmul may make
-the `tensorops` mask path finally win) before investing.
+Exhausted on M1 for accuracy-preserving inference. Confirmed component-by-
+component: mask (58%) at the OC=22 conv2d floor; hourglass (36%) at the
+efficient-native-conv3d floor; `grid_sample` negligible; custom kernels,
+low-rank, temporal/spatial reduction, CPU, and a framework switch all ruled
+out by measurement. The realizable warp ceiling without quality loss is
+**fp16-dtype (~1.12×) × batch=5 (~1.14×) ≈ 1.3×**. Bigger wins exist only
+**outside warp** (SPADE batches +41% — see batch-scaling table; it rides the
+same `predict_batch`) or **off M1** (M3/M4 hardware matmul may revive the
+`tensorops` path; re-benchmark there) or **with retraining** (3×3 mask head).
 
 ### Bench/verify scripts (recreate as needed, per repo convention)
 
-One-off, not checked in: `/tmp/bench_warp_v2.py` (in-process interleaved
-backend sweep — the trustworthy harness), `/tmp/bench_bsweep.py` (batch-size
-sweep), `/tmp/prof_warp.py` (per-substep + mask/hourglass backend profile),
-`/tmp/verify_batch.py` (bit-exactness). All load the model once, force
-`FLP_MLX_TEMPORAL_WARP_INTERVAL=1` + `FLP_MLX_CACHE_SOURCE_GAUSSIAN=0`,
-bypass `predict()`'s `[0]` indexing, and flip backend module-globals at
-runtime (they're read inside `__call__`, so monkeypatching works without
-re-import). **Always interleave configs in one process** — separate
-processes are dominated by thermal/allocator noise.
+One-off, not checked in. Harnesses: `/tmp/bench_warp_v2.py` (in-process
+interleaved backend sweep — the trustworthy timing harness), `/tmp/bench_
+bsweep.py` (batch-size sweep), `/tmp/bench_fp16_warp.py` + `/tmp/bench_fp16_
+b5.py` (bf16 vs fp16 warp), `/tmp/prof_warp.py` (per-substep + mask backend
+profile), `/tmp/prof_hourglass.py` (per-block hourglass profile),
+`/tmp/verify_batch.py` (bit-exactness). Investigations: `/tmp/roofline_mask.py`
+(GEMM-peak vs OC sweep), `/tmp/analyze_mask_rank.py` (HOSVD low-rank),
+`/tmp/exp_mask_native_why.py` (native conv3d KD/OC scan), `/tmp/exp_hourglass_
+conv.py` (packed2d vs native on hourglass), `/tmp/bench_torch_mps.py` (torch-
+MPS comparison), `/tmp/proto_mask_{kernel,tiled,tiled2,simd,acc}.py` +
+`/tmp/e2e_mask_acc.py` (custom-kernel prototypes + end-to-end accuracy),
+`/tmp/exp_interp.py` + `/tmp/exp_lowres_deform.py` (temporal/spatial reduction).
+All load the model once, force `FLP_MLX_TEMPORAL_WARP_INTERVAL=1` +
+`FLP_MLX_CACHE_SOURCE_GAUSSIAN=0`, bypass `predict()`'s `[0]` indexing, and
+flip backend module-globals at runtime (read inside `__call__`, so
+monkeypatching works without re-import). **Always interleave configs in one
+process** — separate processes are dominated by thermal/allocator noise, and
+**never run the mask conv on CPU** (im2col > RAM → swap).
 
 ## Honest summary for triage
 
